@@ -3,7 +3,9 @@ package raccoonman.reterraforged.client.gui.screen.presetconfig;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -13,16 +15,19 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import java.util.function.Function;
+import java.util.zip.ZipFile;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.mojang.serialization.JsonOps;
+import com.sun.nio.file.ExtendedOpenOption;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -45,6 +50,8 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.AbstractButton;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.toasts.SystemToast;
+import net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId;
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.client.gui.screens.worldselection.PresetEditor;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -58,6 +65,7 @@ import raccoonman.reterraforged.world.worldgen.RTFRandomState;
 import raccoonman.reterraforged.data.worldgen.preset.settings.Preset;
 import raccoonman.reterraforged.data.worldgen.preset.settings.Presets;
 import raccoonman.reterraforged.platform.ConfigUtil;
+import raccoonman.reterraforged.mixin.CreateWorldScreenInvoker;
 import raccoonman.reterraforged.registries.RTFRegistries;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -71,6 +79,7 @@ public final class ClientQaMod implements ClientModInitializer {
     private static final Gson COMPACT = new Gson();
     private static final long SEED = 123456789L;
     private static final int SETTLE_TICKS = 30;
+    private static final long TOAST_SETTLE_NANOS = 1_400_000_000L;
     private final Map<String, Object> report = new LinkedHashMap<>();
     private final List<Map<String, Object>> stages = new ArrayList<>();
     private final List<Map<String, Object>> screenshots = new ArrayList<>();
@@ -98,6 +107,8 @@ public final class ClientQaMod implements ClientModInitializer {
     private final String loopbackAddress = System.getProperty("terraforged.clientqa.loopbackAddress", "");
     private static final String CREATED_PRESET = "QA Created Preset";
     private static final String LEGACY_PRESET = "QA Legacy Import";
+    private static final String RETRY_PACK = "qa-export-retry.zip";
+    private static final String STALE_ZIP_ENTRY = "qa-stale-entry.txt";
     private static final List<String> EDITOR_PAGES = List.of("WorldSettingsPage", "CaveSettingsPage", "ClimateSettingsPage",
         "TerrainSettingsPage", "RiverSettingsPage", "FilterSettingsPage", "StructureSettingsPage", "MiscellaneousPage");
     private Path malformedPreset, invalidPreset, legacyPreset, failurePreset;
@@ -105,6 +116,11 @@ public final class ClientQaMod implements ClientModInitializer {
     private boolean regressionComplete, walkingPages, walkingBack;
     private int walkIndex, walkthroughCacheCount;
     private final List<Map<String, Object>> editorNavigation = new ArrayList<>();
+    private final boolean presetIo = Boolean.getBoolean("terraforged.clientqa.presetIo");
+    private Path exportedPack;
+    private String lockedZipHash, retryZipHash;
+    private boolean retryPackSubmitted;
+    private long toastCaptureAfter;
 
     @Override
     public void onInitializeClient() {
@@ -232,6 +248,7 @@ public final class ClientQaMod implements ClientModInitializer {
                     EditBox input = (EditBox) field(page, "input");
                     input.setValue("../QA Invalid");
                     require(!((Button) field(page, "createPreset")).active, "Unsafe filename enabled preset creation");
+                    if (presetIo) verifyRefusedCreation(client, page, input);
                     input.setValue(CREATED_PRESET);
                     press((Button) field(page, "createPreset"));
                     require(Files.isRegularFile(ConfigUtil.rtf("presets").resolve(CREATED_PRESET + ".json")), "Create callback did not save preset");
@@ -247,7 +264,61 @@ public final class ClientQaMod implements ClientModInitializer {
                     Path copy = ConfigUtil.rtf("presets").resolve(CREATED_PRESET + " (1).json");
                     require(Files.readString(copy).equals(Files.readString(original)), "Copy callback did not preserve preset settings");
                     stage("preset-copied-through-button", "Actual Copy callback created a distinct matching preset");
-                    capture(client, "03b-preset-copied.png", "preset-delete");
+                    capture(client, "03b-preset-copied.png", presetIo ? "export-lock" : "preset-delete");
+                }
+                case "export-lock" -> {
+                    var toasts = client.gui.toastManager();
+                    toasts.clear();
+                    pressExport();
+                    exportedPack = ConfigUtil.rtf("exports").resolve(CREATED_PRESET + ".zip");
+                    require(hasToast(client, SystemToastId.WORLD_BACKUP) && !hasToast(client, SystemToastId.PACK_LOAD_FAILURE),
+                        "Initial Export Pack did not show success only");
+                    verifyExportZip(exportedPack, false);
+                    try (var zip = FileSystems.newFileSystem(exportedPack)) {
+                        Files.writeString(zip.getPath("/", STALE_ZIP_ENTRY), "Previous export marker");
+                    }
+                    lockedZipHash = sha256(exportedPack);
+                    toasts.clear();
+                    try (var exclusive = FileChannel.open(exportedPack, StandardOpenOption.READ,
+                            ExtendedOpenOption.NOSHARE_READ, ExtendedOpenOption.NOSHARE_WRITE, ExtendedOpenOption.NOSHARE_DELETE)) {
+                        require(exclusive.isOpen(), "Windows exclusive file handle was not opened");
+                        pressExport();
+                        require(hasToast(client, SystemToastId.PACK_LOAD_FAILURE) && !hasToast(client, SystemToastId.WORLD_BACKUP),
+                            "Locked export did not show failure only");
+                    }
+                    require(sha256(exportedPack).equals(lockedZipHash), "Locked export changed previous archive bytes");
+                    verifyExportZip(exportedPack, true);
+                    report.put("lockedExport", Map.of("windowsExclusiveFileHandle", true, "failureToast", true, "successToast", false,
+                        "previousZipStillReadable", true, "previousSha256", lockedZipHash));
+                    stage("export-lock-refused", "Real Export Pack callback reported failure and preserved the readable previous ZIP");
+                    toastCaptureAfter = System.nanoTime() + TOAST_SETTLE_NANOS;
+                    phase = "export-failure-toast";
+                }
+                case "export-failure-toast" -> {
+                    if (System.nanoTime() < toastCaptureAfter) return;
+                    require(hasToast(client, SystemToastId.PACK_LOAD_FAILURE) && !hasToast(client, SystemToastId.WORLD_BACKUP),
+                        "Locked export failure toast did not survive to the capture frame");
+                    capture(client, "03b1-export-locked-failure-toast.png", "export-unlock");
+                }
+                case "export-unlock" -> {
+                    client.gui.toastManager().clear();
+                    pressExport();
+                    require(hasToast(client, SystemToastId.WORLD_BACKUP) && !hasToast(client, SystemToastId.PACK_LOAD_FAILURE),
+                        "Unlocked Export Pack did not show success only");
+                    verifyExportZip(exportedPack, false);
+                    retryZipHash = sha256(exportedPack);
+                    require(!retryZipHash.equals(lockedZipHash), "Retry left the previous ZIP unchanged");
+                    report.put("retryExport", Map.of("successToast", true, "failureToast", false, "replacedSha256", retryZipHash,
+                        "staleEntryRemoved", true, "path", exportedPack.toAbsolutePath().toString()));
+                    stage("export-unlocked-retry", "Real Export Pack callback replaced the previous ZIP and removed its obsolete member");
+                    toastCaptureAfter = System.nanoTime() + TOAST_SETTLE_NANOS;
+                    phase = "export-success-toast";
+                }
+                case "export-success-toast" -> {
+                    if (System.nanoTime() < toastCaptureAfter) return;
+                    require(hasToast(client, SystemToastId.WORLD_BACKUP) && !hasToast(client, SystemToastId.PACK_LOAD_FAILURE),
+                        "Retry success toast did not survive to the capture frame");
+                    capture(client, "03b2-export-retry-success-toast.png", "preset-delete");
                 }
                 case "preset-delete" -> {
                     selectPreset(CREATED_PRESET + " (1)");
@@ -447,9 +518,24 @@ public final class ClientQaMod implements ClientModInitializer {
                         require(waitingScreen instanceof GenericMessageScreen, "Unexpected screen while waiting for actual preset application: " + (waitingScreen == null ? "null" : waitingScreen.getClass().getName()));
                         return;
                     }
-                    var presets = parent.getUiState().getSettings().worldgenLoadContext().lookupOrThrow(RTFRegistries.PRESET);
+                    var settings = parent.getUiState().getSettings();
+                    var presets = settings.worldgenLoadContext().lookupOrThrow(RTFRegistries.PRESET);
                     if (presets.get(Preset.KEY).isEmpty()) return;
                     if (++ticks < SETTLE_TICKS) return;
+                    if (presetIo && !retryPackSubmitted) {
+                        reloadRetryZip(settings);
+                        retryPackSubmitted = true;
+                        ticks = 0;
+                        return;
+                    }
+                    if (presetIo) {
+                        var enabled = settings.dataConfiguration().dataPacks().getEnabled();
+                        if (!enabled.contains("file/" + RETRY_PACK)) return;
+                        require(!enabled.contains("file/reterraforged-preset.zip"), "Retry ZIP was not the only TerraForged pack selected");
+                        report.put("retryDatapackReload", Map.of("enabledPacks", enabled, "sourceSha256", retryZipHash,
+                            "presetLoaded", true));
+                        stage("retry-zip-loaded", "Minecraft reloaded the exact Export Pack retry ZIP into the real world-creation registry");
+                    }
                     Preset applied = presets.getOrThrow(Preset.KEY).value();
                     require(applied.world().continent.continentScale == 3000, "Actual Done callback applied the wrong preset settings");
                     require(applied.miscellaneous().classicBiomeVariants, "New built-in preset unexpectedly disabled classic variants");
@@ -755,6 +841,64 @@ public final class ClientQaMod implements ClientModInitializer {
         });
         require(count[0] > 0 && range[1] > range[0], "Production preview terrain is empty or constant");
         return Map.of("textureId", field(preview, "textureId").toString(), "textureWidth", texture.getPixels().getWidth(), "textureHeight", texture.getPixels().getHeight(), "cells", count[0], "minHeight", range[0], "maxHeight", range[1], "continentScale", editor.preset.getPreset().world().continent.continentScale, "seed", SEED, "heightSha256", HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private void verifyRefusedCreation(Minecraft client, Object page, EditBox input) throws Exception {
+        Button create = (Button) field(page, "createPreset");
+        Path alias = legacyPreset.resolveSibling(legacyPreset.getFileName().toString().toLowerCase(Locale.ROOT));
+        require(Files.isSameFile(legacyPreset, alias), "Preset regression requires a real case-insensitive directory");
+        input.setValue(LEGACY_PRESET.toLowerCase(Locale.ROOT));
+        require(!create.active, "Case alias of a visible preset enabled Create");
+
+        byte[] original = Files.readAllBytes(legacyPreset);
+        String lateName = "QA Late Destination";
+        input.setValue(lateName);
+        require(create.active, "Unique name did not enable Create before the destination appeared");
+        Path destination = ConfigUtil.rtf("presets").resolve(lateName + ".json");
+        Files.write(destination, original, StandardOpenOption.CREATE_NEW);
+        client.gui.toastManager().clear();
+        try {
+            press(create);
+            require(hasToast(client, SystemToastId.PACK_LOAD_FAILURE), "Stale-list Create did not report the occupied destination");
+            require(java.util.Arrays.equals(original, Files.readAllBytes(destination)), "Stale-list Create changed an occupied preset");
+            require(!Files.exists(destination.resolveSibling(destination.getFileName() + ".bak")), "Create unexpectedly made an edit backup");
+        } finally {
+            client.gui.toastManager().clear();
+            Files.delete(destination);
+        }
+        report.put("presetCreationNoOverwrite", Map.of("caseInsensitiveDirectory", true, "visibleCaseAliasDisabled", true,
+            "lateDestinationPreserved", true, "lateDestinationFailureToast", true));
+        stage("preset-create-refused-overwrite", "The real preset list refused both a visible case alias and a newly occupied destination");
+    }
+
+    private void pressExport() throws Exception {
+        selectPreset(CREATED_PRESET);
+        press((Button) field(field(config, "currentPage"), "exportAsDatapack"));
+    }
+
+    private static boolean hasToast(Minecraft client, SystemToastId id) {
+        return client.gui.toastManager().getToast(SystemToast.class, id) != null;
+    }
+
+    private static void verifyExportZip(Path path, boolean expectStaleEntry) throws Exception {
+        try (var zip = new ZipFile(path.toFile())) {
+            require(zip.getEntry("pack.mcmeta") != null, "Export ZIP is missing pack.mcmeta");
+            require(zip.stream().anyMatch(entry -> entry.getName().startsWith("data/reterraforged/") && !entry.isDirectory()),
+                "Export ZIP is missing its TerraForged data");
+            require((zip.getEntry(STALE_ZIP_ENTRY) != null) == expectStaleEntry, "Unexpected previous ZIP member state");
+        }
+    }
+
+    private void reloadRetryZip(net.minecraft.client.gui.screens.worldselection.WorldCreationContext settings) throws Exception {
+        var parentAccess = (CreateWorldScreenInvoker) parent;
+        var target = parentAccess.reterraforged$getDataPackSelectionSettings(settings.dataConfiguration());
+        Path copy = Files.copy(exportedPack, target.getFirst().resolve(RETRY_PACK));
+        require(sha256(copy).equals(retryZipHash), "Minecraft datapack copy did not match the successful retry ZIP");
+        var repository = target.getSecond();
+        repository.reload();
+        require(repository.removePack("file/reterraforged-preset.zip"), "Previously applied QA pack was not selected");
+        require(repository.addPack("file/" + RETRY_PACK), "Minecraft did not recognize the successful retry ZIP");
+        parentAccess.reterraforged$tryApplyNewDataPacks(repository, false, ignored -> {});
     }
 
     private void capture(Minecraft client, String name, String next) throws Exception {

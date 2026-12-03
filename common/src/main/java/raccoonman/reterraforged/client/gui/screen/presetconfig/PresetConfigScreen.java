@@ -1,17 +1,11 @@
 package raccoonman.reterraforged.client.gui.screen.presetconfig;
 
 import java.io.IOException;
-import java.net.URI;
-import java.nio.file.FileSystem;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.util.Map;
 
 import org.apache.commons.io.file.PathUtils;
 
-import com.google.common.collect.ImmutableMap;
 import com.mojang.datafixers.util.Pair;
 
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
@@ -74,28 +68,29 @@ public class PresetConfigScreen extends LinkedPageScreen {
 	
 	public void exportAsDatapack(Path outputPath, PresetEntry presetEntry) throws IOException {
 		Path datagenPath = Files.createTempDirectory("datagen-target-");
-		Path datagenOutputPath = datagenPath.resolve("output");
-		
-		RegistryAccess registryAccess = this.getSettings().worldgenLoadContext();
-
-		Preset preset = presetEntry.getPreset();
-		Component presetName = presetEntry.getName();
-		
-		DataGenerator dataGenerator = Datapacks.makePreset(preset, registryAccess, datagenPath, datagenOutputPath, presetName.getString());
-		dataGenerator.run();
-		copyToZip(datagenOutputPath, outputPath);
-		PathUtils.deleteDirectory(datagenPath);
-		
+		Throwable failure = null;
+		try {
+			Path datagenOutputPath = datagenPath.resolve("output");
+			RegistryAccess registryAccess = this.getSettings().worldgenLoadContext();
+			Preset preset = presetEntry.getPreset();
+			Component presetName = presetEntry.getName();
+			DataGenerator dataGenerator = Datapacks.makePreset(preset, registryAccess, datagenPath, datagenOutputPath, presetName.getString());
+			dataGenerator.run();
+			PresetZip.write(datagenOutputPath, outputPath);
+		} catch (IOException | RuntimeException | Error e) {
+			failure = e;
+			throw e;
+		} finally {
+			try {
+				PathUtils.deleteDirectory(datagenPath);
+			} catch (IOException cleanupFailure) {
+				if (failure != null) {
+					failure.addSuppressed(cleanupFailure);
+				} else {
+					RTFCommon.LOGGER.warn("Unable to clean datapack staging directory {}", datagenPath, cleanupFailure);
+				}
+			}
+		}
 		RTFCommon.LOGGER.info("Exported datapack to {}", outputPath);
-	}
-	
-	private static void copyToZip(Path input, Path output) {
-		Map<String, String> env = ImmutableMap.of("create", "true");
-	    URI uri = URI.create("jar:" + output.toUri());
-	    try (FileSystem fs = FileSystems.newFileSystem(uri, env)) {
-	        PathUtils.copyDirectory(input, fs.getPath("/"), StandardCopyOption.REPLACE_EXISTING);
-	    } catch (IOException e) {
-	        e.printStackTrace();
-	    }
 	}
 }

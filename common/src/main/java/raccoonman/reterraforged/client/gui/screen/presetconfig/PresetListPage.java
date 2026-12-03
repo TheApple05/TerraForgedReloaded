@@ -79,7 +79,8 @@ class PresetListPage extends BisectedPage<PresetConfigScreen, PresetEntry, Abstr
 			this.input.setTextColor(isValid ? white : red);
 		}, Component.translatable(RTFTranslationKeys.GUI_INPUT_PROMPT).withStyle(ChatFormatting.DARK_GRAY));
 		this.createPreset = PresetWidgets.createThrowingButton(RTFTranslationKeys.GUI_BUTTON_CREATE, () -> {
-			new PresetEntry(Component.literal(this.input.getValue()), Presets.makeLegacyDefault(), false, this).save();
+			Path path = resolvePresetFile(PRESET_PATH, this.input.getValue(), ".json");
+			new PresetFile(path, Presets.makeLegacyDefault()).create();
 			this.rebuildPresets();
 			this.input.setValue(StringUtil.EMPTY_STRING);
 		});
@@ -88,11 +89,11 @@ class PresetListPage extends BisectedPage<PresetConfigScreen, PresetEntry, Abstr
 			PresetEntry preset = this.left.getSelected().getWidget();
 			String name = preset.getName().getString();
 			int counter = 1;
-			String uniqueName;
-			while(Files.exists(resolvePresetFile(PRESET_PATH, uniqueName = name + " (" + counter + ")", ".json"))) {
-				counter++;
-			}
-			new PresetEntry(Component.literal(uniqueName), preset.getPreset().copy(), false, this).save();
+			Path path;
+			do {
+				path = resolvePresetFile(PRESET_PATH, name + " (" + counter++ + ")", ".json");
+			} while (Files.exists(path));
+			new PresetFile(path, preset.getPreset().copy()).create();
 			this.rebuildPresets();
 		});
 		this.deletePreset = PresetWidgets.createThrowingButton(RTFTranslationKeys.GUI_BUTTON_DELETE, () -> {
@@ -206,9 +207,8 @@ class PresetListPage extends BisectedPage<PresetConfigScreen, PresetEntry, Abstr
 	}
 	
 	private boolean hasPresetWithName(String name) {
-		return this.left.children().stream().filter((entry) -> {
-			return entry.getWidget().getName().getString().equals(name);
-		}).findAny().isPresent();
+		return this.left.children().stream()
+				.anyMatch(entry -> entry.getWidget().getName().getString().equalsIgnoreCase(name));
 	}
 	
 	private List<PresetEntry> listPresets(Path path) {

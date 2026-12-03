@@ -2,8 +2,10 @@ package raccoonman.reterraforged.client.gui.screen.presetconfig;
 
 import java.io.IOException;
 import java.io.Reader;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -42,6 +44,32 @@ record PresetFile(Path path, Preset preset) {
             RTFCommon.LOGGER.error("Unable to list presets in {}", directory, e);
         }
         return presets;
+    }
+
+    void create() throws IOException {
+        JsonElement element = Preset.DIRECT_CODEC.encodeStart(JsonOps.INSTANCE, this.preset).getOrThrow();
+        JsonWriter writer;
+        try {
+            writer = new JsonWriter(Files.newBufferedWriter(this.path,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE));
+        } catch (FileAlreadyExistsException e) {
+            FileAlreadyExistsException conflict = new FileAlreadyExistsException(
+                    e.getFile(), e.getOtherFile(), "A preset file with this name already exists");
+            conflict.initCause(e);
+            throw conflict;
+        }
+        try (writer) {
+            writer.setSerializeNulls(false);
+            writer.setIndent("  ");
+            GsonHelper.writeValue(writer, element, null);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                Files.deleteIfExists(this.path);
+            } catch (IOException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
     }
 
     void save() throws IOException {
