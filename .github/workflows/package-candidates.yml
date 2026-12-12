@@ -45,6 +45,7 @@ jobs:
           candidate="${candidates[0]}"
           classpath="${prefix}build/qa/target/compile-classpath.txt"
           python3 tools/qa/verify_cache_lifecycle.py --java-home "$JAVA_HOME" --candidate-only --production-jar "$candidate" --classpath-file "$classpath" --report build/qa/ci/cache-lifecycle.json
+          python3 tools/verify_preset_io.py --java-home "$JAVA_HOME" --production-jar "$candidate" --classpath-file "$classpath" --report build/qa/ci/preset-io.json
           if [ "${{ matrix.loader }}" = "fabric" ]; then
             python3 tools/verify_classic_biome_policy.py --java-home "$JAVA_HOME" --production-jar "$candidate" --classpath-file "$classpath" --report build/qa/ci/classic-biome-policy.json
             python3 tools/verify_preset_files.py --java-home "$JAVA_HOME" --production-jar "$candidate" --classpath-file "$classpath" --report build/qa/ci/preset-files.json

@@ -2,6 +2,7 @@ package raccoonman.reterraforged.client.gui.screen.presetconfig;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,6 +84,7 @@ public final class PresetFileProbe {
         configDir.setAccessible(true);
         configDir.set(FabricLoaderImpl.INSTANCE, config);
         PresetListPage page = new PresetListPage(null);
+        verifyFilenameResolver(config);
         Method list = PresetListPage.class.getDeclaredMethod("listPresets", Path.class);
         list.setAccessible(true);
         @SuppressWarnings("unchecked")
@@ -123,7 +125,35 @@ public final class PresetFileProbe {
             "status", "pass", "assertions", assertions, "minecraft", SharedConstants.getCurrentVersion().id(),
             "scope", "Actual packaged preset codec, file IO and headless list entry save/delete; no rendered client",
             "scenarios", List.of("all_five_builtins_roundtrip", "malformed_and_invalid_import_isolation", "optional_legacy_caves",
-                "legacy_source_path_save_delete", "safe_replacement_backup", "encode_failure_preserves_original", "writer_failure_cleans_temp", "long_filename"))));
+                "legacy_source_path_save_delete", "safe_replacement_backup", "encode_failure_preserves_original",
+                "writer_failure_cleans_temp", "long_filename", "dev27_json_and_zip_filename_guards"))));
         Bootstrap.shutdownStdout();
+    }
+
+    private static void verifyFilenameResolver(Path directory) throws ReflectiveOperationException {
+        Method resolve = PresetListPage.class.getDeclaredMethod("resolvePresetFile", Path.class, String.class, String.class);
+        resolve.setAccessible(true);
+        List<String> rejected = List.of("", " ", "\u2003", "\0", "bad\nname", "bad\rname",
+            "bad\tname", "bad\u007fname", "bad\u0085name", "../outside", "..\\outside", "C:outside",
+            "bad*name", "bad?name", "bad\"name", "bad<name", "bad>name", "bad|name", "CON", "prn",
+            "AUX.data", "nUl", "COM1", "LPT9", "COM\u00b9", "LPT\u00b2.txt", "com\u00b3",
+            "CON .json", "lpt1  .foo", "cOm9.more.parts");
+        List<String> accepted = List.of("Vanillaish", "Legacy Lite", "Legacy Lite (2)", "\u00c9rosion \u65e5\u672c\u8a9e",
+            "my.render", "COM0", "LPT10");
+        for (String extension : List.of(".json", ".zip")) {
+            for (String name : rejected) {
+                try {
+                    resolve.invoke(null, directory, name, extension);
+                    throw new AssertionError("Resolver accepted invalid name " + new Gson().toJson(name) + extension);
+                } catch (InvocationTargetException failure) {
+                    check(failure.getCause() instanceof IOException,
+                        "Resolver rejects " + new Gson().toJson(name) + extension + " with IOException");
+                }
+            }
+            for (String name : accepted) {
+                check(directory.resolve(name + extension).equals(resolve.invoke(null, directory, name, extension)),
+                    "Resolver preserves valid name " + name + extension);
+            }
+        }
     }
 }
